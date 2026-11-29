@@ -11,7 +11,7 @@ import pytest
 
 import h5t
 
-from .conftest import EagerMeasurement, Nested
+from .conftest import EagerMeasurement, Nested, Result
 
 
 @h5t.group()
@@ -59,6 +59,17 @@ def test_dump_requires_a_new_destination(tmp_path: Path) -> None:
         h5t.dump(record, path)
 
     assert path.read_bytes() == b"do not replace"
+
+
+def test_dump_serializes_converted_attributes(tmp_path: Path, result_file: Path) -> None:
+    loaded = h5t.load(Result, result_file)
+    path = tmp_path / "serialized.h5"
+
+    h5t.dump(loaded, path)
+
+    with h5py.File(path, "r") as file:
+        assert file.attrs["config"] == '{"enabled": true}'
+    assert h5t.load(Result, path).config == loaded.config == {"enabled": True}
 
 
 def test_dump_reports_write_time_type_errors_with_member_path(tmp_path: Path) -> None:

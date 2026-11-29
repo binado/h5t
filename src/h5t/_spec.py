@@ -25,10 +25,13 @@ class Attr:
     """Declare a field as an HDF5 attribute.
 
     ``converter`` is applied to the value returned by h5py before Pydantic
-    validation. It is useful for serialized attributes such as JSON strings.
+    validation. ``serializer`` turns the validated Python value into an HDF5
+    attribute value when dumping. For JSON attributes, use ``json.loads`` as the
+    converter and ``json.dumps`` as the serializer.
     """
 
     converter: Callable[[Any], Any] | None = None
+    serializer: Callable[[Any], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +116,7 @@ class FieldSpec:
     optional: bool = False
     default: Any = _NO_DEFAULT
     converter: Callable[[Any], Any] | None = None
+    serializer: Callable[[Any], Any] | None = None
     eager: bool = False
     member_type: type | None = None
     foreign: ForeignSpec | None = None

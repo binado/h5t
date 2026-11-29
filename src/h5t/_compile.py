@@ -341,6 +341,9 @@ def _field_spec(
     if attr_marker is not None and attr_marker.converter is not None:
         if not callable(attr_marker.converter):
             raise _schema_error(owner, py_name, "Attr.converter must be callable")
+    if attr_marker is not None and attr_marker.serializer is not None:
+        if not callable(attr_marker.serializer):
+            raise _schema_error(owner, py_name, "Attr.serializer must be callable")
     if attr_marker is not None and eager_marker is not None:
         raise _schema_error(owner, py_name, "Attr and Eager cannot be combined")
     if payload_marker is not None and attr_marker is not None:
@@ -441,6 +444,7 @@ def _field_spec(
         optional=optional,
         default=default,
         converter=attr_marker.converter if attr_marker is not None else None,
+        serializer=attr_marker.serializer if attr_marker is not None else None,
         eager=eager_marker is not None,
         member_type=member_type,
         foreign=foreign,
@@ -1057,27 +1061,40 @@ def _load_foreign_group(foreign: ForeignSpec, group: h5py.Group, filename: str, 
     return _construct_record(foreign, values, path)
 
 
-def _record_value(record: Any, field: FieldSpec, path: str) -> Any:
-    """Read and validate one Python field before writing it at ``path``."""
+def _record_value(record: Any, name: str, path: str) -> Any:
+    """Read one Python field before writing it at ``path``."""
     try:
-        value = getattr(record, field.py_name)
+        return getattr(record, name)
     except AttributeError as exc:
-        raise ValidationError(path, f"record has no field {field.py_name!r}") from exc
-    return _validate_value(field, value, path)
+        raise ValidationError(path, f"record has no field {name!r}") from exc
+
+
+def _write_attribute(
+    field: FieldSpec, value: Any, node: h5py.Group | h5py.Dataset, parent_path: str
+) -> None:
+    """Validate, serialize, and write one HDF5 attribute."""
+    path = attr_path(parent_path, field.h5_name)
+    value = _validate_value(field, value, path)
+    if value is None:
+        return
+    if field.serializer is not None:
+        try:
+            value = field.serializer(value)
+        except Exception as exc:
+            raise ConversionError(path, f"attribute serializer failed: {exc}") from exc
+    try:
+        node.attrs[field.h5_name] = value
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(path, f"cannot write attribute: {exc}") from exc
 
 
 def _dump_attribute(
     field: FieldSpec, record: Any, node: h5py.Group | h5py.Dataset, path: str
 ) -> None:
-    """Validate and write one record field as an HDF5 attribute."""
+    """Read a record field and write it as an HDF5 attribute."""
     attribute_path = attr_path(path, field.h5_name)
-    value = _record_value(record, field, attribute_path)
-    if value is None:
-        return
-    try:
-        node.attrs[field.h5_name] = value
-    except (TypeError, ValueError) as exc:
-        raise ValidationError(attribute_path, f"cannot write attribute: {exc}") from exc
+    value = _record_value(record, field.py_name, attribute_path)
+    _write_attribute(field, value, node, path)
 
 
 def _dump_foreign_dataset(
@@ -1115,7 +1132,9 @@ def _dump_group_values(spec: ClassSpec, record: Any, group: h5py.Group, path: st
             continue
 
         member_path = child_path(path, field.h5_name)
-        value = _record_value(record, field, member_path)
+        value = _validate_value(
+            field, _record_value(record, field.py_name, member_path), member_path
+        )
         if value is None:
             continue
         if field.kind is MemberKind.GROUP:

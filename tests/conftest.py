@@ -55,7 +55,7 @@ class Result:
 
     version: int
     renamed: Annotated[str, h5t.Name("stored-name")]
-    config: Annotated[dict[str, Any], h5t.Attr(converter=json.loads)]
+    config: Annotated[dict[str, Any], h5t.Attr(converter=json.loads, serializer=json.dumps)]
     array_attr: Annotated[np.ndarray, h5t.Attr()]
     values: np.ndarray
     measurement: Annotated[LazyMeasurement, h5t.Payload("data")]

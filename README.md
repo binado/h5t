@@ -55,7 +55,7 @@ class Result:
     title: Annotated[str, h5t.Name("name")] # renamed attribute
     config: Annotated[
         dict[str, Any],
-        h5t.Attr(converter=json.loads),
+        h5t.Attr(converter=json.loads, serializer=json.dumps),
     ]
     array_attr: Annotated[np.ndarray, h5t.Attr()]
     values: np.ndarray                        # eager dataset payload
@@ -74,6 +74,8 @@ h5t.dump(result, Path("copy.h5"), root="/")
 must not already exist; h5t opens it with exclusive creation rather than replacing an
 existing file or existing HDF5 content. Optional fields whose value is `None` are
 omitted, matching how `h5t.load()` represents an absent optional member.
+When an attribute's Python representation differs from its HDF5 representation,
+set `Attr(serializer=...)` to turn its validated value into the value to store.
 
 Bind a `Mapping`-annotated field with `attrs=` (see below) to receive the node's full
 attribute snapshot: an immutable mapping keyed by on-disk HDF5 name, where declared
