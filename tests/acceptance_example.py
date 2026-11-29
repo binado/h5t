@@ -1,11 +1,9 @@
 """Static acceptance surface checked by ty."""
 
-from __future__ import annotations
-
 import dataclasses
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
 import numpy as np
 
@@ -62,3 +60,12 @@ unit: str = result.recording.unit
 payload: np.ndarray = result.recording.payload
 attrs: Mapping[str, Any] = result.recording.attrs
 marked_payload: np.ndarray = result.marked.payload
+
+
+@h5t.group()
+class DictRecord(TypedDict):
+    version: int
+
+
+dict_record: DictRecord = h5t.load(DictRecord, Path("result.h5"))
+h5t.dump(dict_record, Path("copy.h5"), schema=DictRecord)

@@ -1,4 +1,4 @@
-"""Schema compilation and detached HDF5 loading."""
+"""Schema compilation and detached HDF5 loading and writing."""
 
 from __future__ import annotations
 
@@ -244,11 +244,15 @@ def _build_adapter(owner: type, py_name: str, annotation: Any) -> TypeAdapter[An
         raise _schema_error(owner, py_name, f"cannot construct a validator: {exc}") from exc
 
 
+def _runtime_record_type(record_type: type) -> type:
+    return dict if typing.is_typeddict(record_type) else record_type
+
+
 def _build_record_adapter(
     owner: type, py_name: str, record_type: type, optional: bool
 ) -> TypeAdapter[Any]:
     """Build an instance-only adapter without inspecting a record's own fields."""
-    runtime_type = dict if typing.is_typeddict(record_type) else record_type
+    runtime_type = _runtime_record_type(record_type)
     annotation: Any = InstanceOf.__class_getitem__(runtime_type)
     if optional:
         annotation = annotation | None
@@ -946,6 +950,8 @@ def _write_attribute(
     """
     path = attr_path(parent_path, field.h5_name)
     value = _validate_value(field, value, path)
+    if value is None and field.optional:
+        return
     if field.serializer is not None:
         try:
             value = field.serializer(value)
@@ -1095,6 +1101,87 @@ def _load_foreign_group(foreign: ForeignSpec, group: h5py.Group, filename: str, 
     return _construct_record(foreign, values, path)
 
 
+def _record_reader(foreign: ForeignSpec, record: Any) -> Callable[[str], Any]:
+    if typing.is_typeddict(foreign.record_type):
+        return record.__getitem__
+    return lambda name: getattr(record, name)
+
+
+def _record_value(read_field: Callable[[str], Any], name: str, path: str) -> Any:
+    """Read one Python field before writing it at ``path``."""
+    try:
+        return read_field(name)
+    except (AttributeError, KeyError) as exc:
+        raise ValidationError(path, f"record has no field {name!r}") from exc
+
+
+def _dump_attribute(
+    field: FieldSpec, read_field: Callable[[str], Any], node: h5py.Group | h5py.Dataset, path: str
+) -> None:
+    """Read a record field and write it as an HDF5 attribute."""
+    attribute_path = attr_path(path, field.h5_name)
+    value = _record_value(read_field, field.py_name, attribute_path)
+    _write_attribute(field, value, node, path)
+
+
+def _dump_foreign_dataset(
+    foreign: ForeignSpec, record: Any, group: h5py.Group, name: str, path: str
+) -> None:
+    """Write a dataset-shaped record and its declared attributes."""
+    read_field = _record_reader(foreign, record)
+    assert foreign.data is not None
+    payload = _record_value(read_field, foreign.data, path)
+    if foreign.lazy_type is not None:
+        if not isinstance(payload, foreign.lazy_type):
+            raise ValidationError(path, f"expected payload {foreign.lazy_type.__name__}")
+        payload = payload.data
+    elif not isinstance(payload, np.ndarray):
+        raise ValidationError(path, "expected payload np.ndarray")
+
+    try:
+        dataset = group.create_dataset(name, data=payload)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError(path, f"cannot write dataset: {exc}") from exc
+    for field in foreign.spec.fields:
+        _dump_attribute(field, read_field, dataset, path)
+
+
+def _dump_foreign_group(foreign: ForeignSpec, record: Any, group: h5py.Group, path: str) -> None:
+    """Write a group-shaped record recursively into ``group``."""
+    read_field = _record_reader(foreign, record)
+    for field in foreign.spec.fields:
+        if field.kind is MemberKind.ATTRIBUTE:
+            _dump_attribute(field, read_field, group, path)
+            continue
+
+        member_path = child_path(path, field.h5_name)
+        value = _validate_value(
+            field, _record_value(read_field, field.py_name, member_path), member_path
+        )
+        if value is None:
+            continue
+        if field.kind is MemberKind.GROUP:
+            assert field.member_type is not None
+            child_spec = _compiled_record(field.member_type)
+            child = group.create_group(field.h5_name)
+            _dump_foreign_group(child_spec, value, child, member_path)
+        elif field.kind is MemberKind.DATASET:
+            if field.foreign is not None:
+                _dump_foreign_dataset(field.foreign, value, group, field.h5_name, member_path)
+            else:
+                # A bare LazyArray member has no record wrapper or declared attributes.
+                lazy = typing.cast(LazyArray, value)
+                try:
+                    group.create_dataset(field.h5_name, data=lazy.data)
+                except (TypeError, ValueError) as exc:
+                    raise ValidationError(member_path, f"cannot write dataset: {exc}") from exc
+        else:
+            try:
+                group.create_dataset(field.h5_name, data=value)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(member_path, f"cannot write dataset: {exc}") from exc
+
+
 _T = typing.TypeVar("_T")
 
 
@@ -1131,3 +1218,44 @@ def load(schema: type[_T], path: str | os.PathLike[str], root: str = "/") -> _T:
         if not isinstance(node, h5py.Group):
             raise ValidationError(normalized_root, "expected a group, found a dataset")
         return typing.cast(_T, _load_foreign_group(foreign, node, filename, normalized_root))
+
+
+def dump(
+    record: object,
+    path: str | os.PathLike[str],
+    root: str = "/",
+    *,
+    schema: type | None = None,
+) -> None:
+    """Write a group record to ``root`` in a newly created HDF5 file.
+
+    The destination must not already exist. This avoids silently replacing either a
+    complete file or content below ``root``.
+
+    Pass the ``@h5t.group`` class as ``schema`` for a ``TypedDict`` record. Its
+    runtime value is a plain dictionary. By default, the schema is ``type(record)``.
+    """
+    record_type = type(record) if schema is None else schema
+    if not (isinstance(record_type, type) and "__h5t_record__" in record_type.__dict__):
+        raise SchemaError(f"{record_type!r} is not a decorated record (@h5t.dataset/@h5t.group)")
+    foreign = _compiled_record(record_type)
+    if foreign.kind is not RecordKind.GROUP:
+        raise SchemaError(
+            f"{record_type.__name__} is a dataset record (@h5t.dataset); h5t.dump needs a "
+            "@h5t.group record"
+        )
+    try:
+        filesystem_path = os.fsdecode(os.fspath(path))
+    except TypeError as exc:
+        raise TypeError("path must be a filesystem path") from exc
+    if not isinstance(root, str) or not posixpath.isabs(root):
+        raise ValueError("root must be an absolute HDF5 group path")
+    normalized_root = posixpath.normpath(root)
+    if normalized_root.startswith("//"):
+        normalized_root = "/" + normalized_root.lstrip("/")
+    if not isinstance(record, _runtime_record_type(record_type)):
+        raise ValidationError(normalized_root, f"expected an instance of {record_type.__name__}")
+    filename = os.path.abspath(filesystem_path)
+    with h5py.File(filename, mode="x") as h5file:
+        group = h5file.require_group(normalized_root)
+        _dump_foreign_group(foreign, record, group, normalized_root)

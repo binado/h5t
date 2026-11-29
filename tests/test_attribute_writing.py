@@ -6,21 +6,25 @@ import dataclasses
 import json
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated
 
 import h5py
 import numpy as np
 import pytest
 
 import h5t
-from h5t._compile import _write_attribute
-
-
-def _fields(record: type) -> dict[str, Any]:
-    return {field.py_name: field for field in record.__h5t_record__.spec.fields}
 
 
 def test_json_converter_and_serializer_round_trip(tmp_path: Path) -> None:
+    @h5t.dataset(data="data")
+    @dataclasses.dataclass
+    class Measurement:
+        data: np.ndarray
+        config: Annotated[
+            dict[str, list[int]],
+            h5t.Attr(converter=json.loads, serializer=json.dumps),
+        ]
+
     @h5t.group()
     @dataclasses.dataclass
     class Schema:
@@ -29,14 +33,20 @@ def test_json_converter_and_serializer_round_trip(tmp_path: Path) -> None:
             h5t.Name("stored-payload"),
             h5t.Attr(converter=json.loads, serializer=json.dumps),
         ]
+        measurement: Measurement
 
     path = tmp_path / "json.h5"
-    with h5py.File(path, "w") as file:
-        _write_attribute(_fields(Schema)["payload"], {"numbers": [1, 2]}, file, "/group")
-        assert json.loads(file.attrs["stored-payload"]) == {"numbers": [1, 2]}
+    config = {"numbers": [1, 2]}
+    h5t.dump(Schema(config, Measurement(np.arange(3), config)), path, root="/group")
+    with h5py.File(path, "r") as file:
+        group = file["/group"]
+        assert json.loads(group.attrs["stored-payload"]) == config
+        assert json.loads(group["measurement"].attrs["config"]) == config
 
-    loaded = h5t.load(Schema, path)
-    assert loaded.payload == {"numbers": [1, 2]}
+    loaded = h5t.load(Schema, path, root="/group")
+    assert loaded.payload == config
+    assert loaded.measurement.config == config
+    np.testing.assert_array_equal(loaded.measurement.data, np.arange(3))
 
 
 def test_serializer_failure_is_public_chained_and_path_aware(tmp_path: Path) -> None:
@@ -48,26 +58,35 @@ def test_serializer_failure_is_public_chained_and_path_aware(tmp_path: Path) -> 
     class Schema:
         value: Annotated[str, h5t.Name("stored"), h5t.Attr(serializer=broken)]
 
-    with h5py.File(tmp_path / "failure.h5", "w") as file:
-        with pytest.raises(h5t.ConversionError, match="cannot encode") as caught:
-            _write_attribute(_fields(Schema)["value"], "bad", file, "/group")
+    with pytest.raises(h5t.ConversionError, match="cannot encode") as caught:
+        h5t.dump(Schema("bad"), tmp_path / "failure.h5", root="/group")
     assert caught.value.path == "/group@stored"
     assert isinstance(caught.value.__cause__, RuntimeError)
 
 
 def test_write_validates_before_serializing(tmp_path: Path) -> None:
-    calls: list[Any] = []
+    calls: list[int] = []
+
+    def serialize(value: int) -> str:
+        calls.append(value)
+        return str(value)
 
     @h5t.group()
     @dataclasses.dataclass
     class Schema:
-        value: Annotated[int, h5t.Attr(serializer=lambda value: calls.append(value))]
+        value: Annotated[int, h5t.Attr(serializer=serialize)]
+        optional: Annotated[int | None, h5t.Attr(serializer=serialize)] = None
 
-    with h5py.File(tmp_path / "validation.h5", "w") as file:
-        with pytest.raises(h5t.ValidationError) as caught:
-            _write_attribute(_fields(Schema)["value"], "not-an-int", file, "/group")
+    path = tmp_path / "valid.h5"
+    h5t.dump(Schema("3"), path)
+    with h5py.File(path, "r") as file:
+        assert file.attrs["value"] == "3"
+        assert "optional" not in file.attrs
+
+    with pytest.raises(h5t.ValidationError) as caught:
+        h5t.dump(Schema("not-an-int"), tmp_path / "validation.h5", root="/group")
     assert caught.value.path == "/group@value"
-    assert calls == []
+    assert calls == [3]
 
 
 def test_numpy_attributes_enums_and_scalars_are_hdf5_writable(tmp_path: Path) -> None:
@@ -82,12 +101,9 @@ def test_numpy_attributes_enums_and_scalars_are_hdf5_writable(tmp_path: Path) ->
         count: int
         scalar: np.int64
 
-    fields = _fields(Schema)
-    with h5py.File(tmp_path / "native.h5", "w") as file:
-        _write_attribute(fields["array"], np.arange(3), file, "/")
-        _write_attribute(fields["mode"], Mode.FAST, file, "/")
-        _write_attribute(fields["count"], 3, file, "/")
-        _write_attribute(fields["scalar"], np.int64(4), file, "/")
+    path = tmp_path / "native.h5"
+    h5t.dump(Schema(np.arange(3), Mode.FAST, 3, np.int64(4)), path)
+    with h5py.File(path, "r") as file:
         np.testing.assert_array_equal(file.attrs["array"], np.arange(3))
         assert file.attrs["mode"] == "fast"
         assert file.attrs["count"] == 3
@@ -100,9 +116,8 @@ def test_converter_is_not_used_as_an_implicit_serializer(tmp_path: Path) -> None
     class Schema:
         payload: Annotated[dict[str, int], h5t.Attr(converter=json.loads)]
 
-    with h5py.File(tmp_path / "one-way.h5", "w") as file:
-        with pytest.raises(h5t.ValidationError, match=r"Attr\(serializer") as caught:
-            _write_attribute(_fields(Schema)["payload"], {"value": 1}, file, "/group")
+    with pytest.raises(h5t.ValidationError, match=r"Attr\(serializer") as caught:
+        h5t.dump(Schema({"value": 1}), tmp_path / "one-way.h5", root="/group")
     assert caught.value.path == "/group@payload"
 
 

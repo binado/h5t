@@ -5,8 +5,9 @@
 [![CI](https://github.com/binado/h5t/actions/workflows/ci.yml/badge.svg)](https://github.com/binado/h5t/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/binado/h5t/blob/main/LICENSE)
 
-`h5t` loads HDF5 groups into detached, typed Python records. Group attributes and
-ordinary NumPy-array fields are materialized while the file is open. Typed datasets
+`h5t` loads HDF5 groups into detached, typed Python records and writes those records
+back to HDF5. Group attributes and ordinary NumPy-array fields are materialized
+while the file is open. Typed datasets
 keep snapshot metadata and can read their payload lazily without retaining an open
 file descriptor.
 
@@ -66,7 +67,13 @@ class Result:
 
 
 result = h5t.load(Result, Path("result.h5"), root="/")
+h5t.dump(result, Path("copy.h5"), root="/")
 ```
+
+`h5t.dump()` writes a group record and its declared members to a new file. It requires
+a destination path that does not exist. Optional fields whose value is `None` are
+omitted. For a `TypedDict` root, pass its decorated record class as `schema=`, since
+the runtime value is a dictionary.
 
 Bind a `Mapping`-annotated field with `attrs=` (see below) to receive the node's full
 attribute snapshot: an immutable mapping keyed by on-disk HDF5 name, where declared
@@ -87,12 +94,12 @@ with lazy.open() as live:
 ```
 
 `h5t.load()` closes every handle on normal and exceptional exits, and so does
-`LazyArray.open()`. h5t only ever reads: it builds a record by calling the record type's
-own constructor with the loaded values, and offers no way to write one back.
+`LazyArray.open()`. Loading builds each record by calling its constructor with the
+loaded values.
 
 ## Field rules
 
-| Annotation | HDF5 representation | Loading behavior |
+| Annotation | HDF5 representation | Behavior |
 | --- | --- | --- |
 | `@h5t.group()`-decorated class | child group (or the root) | recursively materialized via `record_type(**fields)` |
 | `@h5t.dataset(data=...)`-decorated class | child dataset | attributes loaded, `record_type(**fields)` constructed |
@@ -106,8 +113,8 @@ own constructor with the loaded values, and offers no way to write one back.
 `Attr(converter=..., serializer=...)` defines independent directions: `converter` turns
 the raw h5py value into a value suitable for Pydantic validation while loading, and
 `serializer` turns a validated Python value into an h5py-writable value while writing.
-h5t never assumes that a converter is reversible. `Name("stored-name")` renames any field kind. `Attr` is valid only for attributes and
-never combines with `Payload`. `Eager` is valid only for dataset fields; combined with
+`Name("stored-name")` renames any field kind. `Attr` applies to attributes and
+cannot be combined with `Payload`. `Eager` is valid only for dataset fields; combined with
 `Payload` it is allowed only when the payload field is `LazyArray` (it prefetches the
 array), since an `np.ndarray` payload is already eager.
 A parameterized alias such as `numpy.typing.NDArray[np.floating]` is accepted wherever
