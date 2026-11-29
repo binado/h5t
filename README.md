@@ -54,7 +54,7 @@ class Result:
     title: Annotated[str, h5t.Name("name")] # renamed attribute
     config: Annotated[
         dict[str, Any],
-        h5t.Attr(converter=json.loads),
+        h5t.Attr(converter=json.loads, serializer=json.dumps),
     ]
     array_attr: Annotated[np.ndarray, h5t.Attr()]
     values: np.ndarray                        # eager dataset payload
@@ -98,12 +98,19 @@ before writing. An optional field is omitted only when its validated value is `N
 a required field that is `None`, missing, or cannot be read raises `ValidationError` at
 its attribute or child path.
 
-Defaults do not mean “omit this value” when writing. Values equal to a class-body
-default or the result of a `default_factory` are materialized in the file. This is
-necessary because a loaded record contains the resolved value, but does not remember
-whether the corresponding HDF5 member was present or supplied by the loader. Thus a
-load/dump/load round trip produces equivalent records, but does not promise to preserve
-the original presence or absence of defaulted members.
+For a `TypedDict` group, pass its decorated type explicitly with
+`h5t.dump(record, path, schema=MyGroup)`. A loaded `TypedDict` is a plain `dict`.
+
+Use `Attr(serializer=...)` to turn a validated attribute value into a value that
+HDF5 can store. For example, pair `converter=json.loads` with
+`serializer=json.dumps` to round-trip a dictionary stored as JSON. Serializer failures
+raise `ConversionError` at the attribute path.
+
+Values equal to a class-body default or the result of a `default_factory` are
+materialized in the file. A loaded record remembers the resolved value, so a
+load/dump/load round trip can change which defaulted members are present on disk.
+Only declared members are written. Undeclared attributes kept in an `attrs=` snapshot
+under `extras="ignore"` are absent after reloading the dumped file.
 
 ## Field rules
 

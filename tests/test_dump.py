@@ -1,8 +1,10 @@
-from __future__ import annotations
-
 import dataclasses
+import json
+from typing import Annotated, TypedDict
 
 import h5py
+import numpy as np
+import pytest
 
 import h5t
 
@@ -59,3 +61,96 @@ def test_dump_rejects_none_or_unreadable_required_field_at_field_path(tmp_path):
         assert str(exc).startswith("/@required:")
     else:
         raise AssertionError("expected ValidationError")
+
+
+def test_dump_serializes_group_and_dataset_attributes(tmp_path):
+    config_type = Annotated[dict[str, int], h5t.Attr(converter=json.loads, serializer=json.dumps)]
+
+    @h5t.dataset(data="data")
+    @dataclasses.dataclass
+    class Measurement:
+        data: np.ndarray
+        config: config_type
+
+    @h5t.group()
+    @dataclasses.dataclass
+    class Result:
+        sample: Measurement
+        config: config_type
+
+    path = tmp_path / "serialized.h5"
+    h5t.dump(Result(Measurement(np.arange(2), {"count": 2}), {"count": 1}), path)
+
+    with h5py.File(path) as file:
+        assert json.loads(file.attrs["config"]) == {"count": 1}
+        assert json.loads(file["sample"].attrs["config"]) == {"count": 2}
+    loaded = h5t.load(Result, path)
+    assert loaded.config == {"count": 1}
+    assert loaded.sample.config == {"count": 2}
+
+
+def test_dump_rejects_unwritable_converted_value_at_attribute_path(tmp_path):
+    @h5t.group()
+    @dataclasses.dataclass
+    class Result:
+        config: Annotated[dict[str, int], h5t.Attr(converter=json.loads)]
+
+    with pytest.raises(h5t.ValidationError, match="define Attr\\(serializer=") as error:
+        h5t.dump(Result({"count": 1}), tmp_path / "unwritable.h5")
+    assert error.value.path == "/@config"
+
+
+def test_dump_reports_serializer_failure_at_attribute_path(tmp_path):
+    def fail(value):
+        raise ValueError(f"cannot serialize {value}")
+
+    @h5t.group()
+    @dataclasses.dataclass
+    class Result:
+        count: Annotated[int, h5t.Attr(serializer=fail), h5t.Name("stored-count")]
+
+    with pytest.raises(h5t.ConversionError, match="cannot serialize 3") as error:
+        h5t.dump(Result(3), tmp_path / "failed.h5", root="/run")
+    assert error.value.path == "/run@stored-count"
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_dump_rejects_wrong_dataset_record_payload_type(tmp_path, lazy):
+    data_type = h5t.LazyArray if lazy else np.ndarray
+
+    @h5t.dataset(data="data")
+    @dataclasses.dataclass
+    class Measurement:
+        data: data_type
+
+    @h5t.group()
+    @dataclasses.dataclass
+    class Result:
+        sample: Measurement
+
+    payload = np.arange(2) if lazy else [0, 1]
+    path = tmp_path / "wrong-payload.h5"
+    with pytest.raises(h5t.ValidationError, match="expected payload of type") as error:
+        h5t.dump(Result(Measurement(payload)), path)
+    assert error.value.path == "/sample"
+    with h5py.File(path) as file:
+        assert "sample" not in file
+
+
+def test_dump_accepts_loaded_typed_dict_with_explicit_schema(tmp_path):
+    @h5t.group()
+    class Child(TypedDict):
+        value: int
+
+    @h5t.group()
+    class Result(TypedDict):
+        child: Child
+
+    source = tmp_path / "source.h5"
+    output = tmp_path / "copy.h5"
+    with h5py.File(source, "w") as file:
+        file.create_group("child").attrs["value"] = 3
+
+    loaded = h5t.load(Result, source)
+    h5t.dump(loaded, output, schema=Result)
+    assert h5t.load(Result, output) == loaded == {"child": {"value": 3}}

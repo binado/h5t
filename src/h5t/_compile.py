@@ -341,6 +341,9 @@ def _field_spec(
     if attr_marker is not None and attr_marker.converter is not None:
         if not callable(attr_marker.converter):
             raise _schema_error(owner, py_name, "Attr.converter must be callable")
+    if attr_marker is not None and attr_marker.serializer is not None:
+        if not callable(attr_marker.serializer):
+            raise _schema_error(owner, py_name, "Attr.serializer must be callable")
     if attr_marker is not None and eager_marker is not None:
         raise _schema_error(owner, py_name, "Attr and Eager cannot be combined")
     if payload_marker is not None and attr_marker is not None:
@@ -441,6 +444,7 @@ def _field_spec(
         optional=optional,
         default=default,
         converter=attr_marker.converter if attr_marker is not None else None,
+        serializer=attr_marker.serializer if attr_marker is not None else None,
         eager=eager_marker is not None,
         member_type=member_type,
         foreign=foreign,
@@ -1076,6 +1080,28 @@ def _write_field_value(record: Any, field: FieldSpec, path: str) -> Any:
     return None if value is None and field.optional else value
 
 
+def _write_attribute(
+    field: FieldSpec, value: Any, node: h5py.Group | h5py.Dataset, path: str
+) -> None:
+    """Write a validated attribute value, applying its serializer if declared."""
+    if field.serializer is not None:
+        try:
+            value = field.serializer(value)
+        except Exception as exc:
+            raise ConversionError(path, f"attribute serializer failed: {exc}") from exc
+    if isinstance(value, Enum):
+        value = value.value
+    try:
+        node.attrs[field.h5_name] = value
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        hint = (
+            " (define Attr(serializer=...) for converted values)"
+            if field.converter is not None and field.serializer is None
+            else ""
+        )
+        raise ValidationError(path, f"attribute value is not HDF5-writable{hint}: {exc}") from exc
+
+
 def _write_foreign_dataset(
     foreign: ForeignSpec, record: Any, parent: h5py.Group, name: str, path: str
 ) -> None:
@@ -1084,6 +1110,12 @@ def _write_foreign_dataset(
     payload = _record_value(record, foreign.data, path)
     if payload is None:
         raise ValidationError(path, "required payload field produced None")
+    payload_type = foreign.lazy_type or np.ndarray
+    if not isinstance(payload, payload_type):
+        raise ValidationError(
+            path,
+            f"expected payload of type {payload_type.__name__}, found {type(payload).__name__}",
+        )
     if isinstance(payload, LazyArray):
         payload = payload.data
     try:
@@ -1094,7 +1126,7 @@ def _write_foreign_dataset(
         field_path = attr_path(path, field.h5_name)
         value = _write_field_value(record, field, field_path)
         if value is not None:
-            node.attrs[field.h5_name] = value
+            _write_attribute(field, value, node, field_path)
 
 
 def _write_foreign_group(foreign: ForeignSpec, record: Any, group: h5py.Group, path: str) -> None:
@@ -1111,7 +1143,7 @@ def _write_foreign_group(foreign: ForeignSpec, record: Any, group: h5py.Group, p
         if value is None:
             continue
         if field.kind is MemberKind.ATTRIBUTE:
-            group.attrs[field.h5_name] = value
+            _write_attribute(field, value, group, field_path)
         elif field.kind is MemberKind.ARRAY:
             group.create_dataset(field.h5_name, data=value)
         elif field.kind is MemberKind.DATASET:
@@ -1164,14 +1196,20 @@ def load(schema: type[_T], path: str | os.PathLike[str], root: str = "/") -> _T:
         return typing.cast(_T, _load_foreign_group(foreign, node, filename, normalized_root))
 
 
-def dump(record: Any, path: str | os.PathLike[str], root: str = "/") -> None:
+def dump(
+    record: Any, path: str | os.PathLike[str], root: str = "/", *, schema: type | None = None
+) -> None:
     """Write a decorated group record to a new HDF5 file.
 
     Only optional fields whose validated runtime value is ``None`` are omitted. In
     particular, values equal to a field default are written because records do not
     retain the on-disk presence information observed while loading.
+
+    By default, the record's type supplies the schema. Pass the decorated schema
+    explicitly for a ``TypedDict`` record, which is a plain ``dict`` at runtime.
     """
-    schema = type(record)
+    if schema is None:
+        schema = type(record)
     if not (isinstance(schema, type) and "__h5t_record__" in schema.__dict__):
         raise SchemaError(f"{schema!r} is not a decorated record (@h5t.dataset/@h5t.group)")
     foreign = _compiled_record(schema)
@@ -1189,6 +1227,9 @@ def dump(record: Any, path: str | os.PathLike[str], root: str = "/") -> None:
     normalized_root = posixpath.normpath(root)
     if normalized_root.startswith("//"):
         normalized_root = "/" + normalized_root.lstrip("/")
+    runtime_type = dict if typing.is_typeddict(schema) else schema
+    if not isinstance(record, runtime_type):
+        raise ValidationError(normalized_root, f"expected an instance of {runtime_type.__name__}")
     with h5py.File(filesystem_path, mode="w") as h5file:
         group = h5file["/"] if normalized_root == "/" else h5file.require_group(normalized_root)
         _write_foreign_group(foreign, record, group, normalized_root)
