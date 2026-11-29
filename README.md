@@ -76,6 +76,8 @@ existing file or existing HDF5 content. Optional fields whose value is `None` ar
 omitted, matching how `h5t.load()` represents an absent optional member.
 When an attribute's Python representation differs from its HDF5 representation,
 set `Attr(serializer=...)` to turn its validated value into the value to store.
+For a `TypedDict` root record, pass the decorated schema explicitly as
+`h5t.dump(result, Path("copy.h5"), schema=Result)`.
 
 Bind a `Mapping`-annotated field with `attrs=` (see below) to receive the node's full
 attribute snapshot: an immutable mapping keyed by on-disk HDF5 name, where declared
