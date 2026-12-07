@@ -4,7 +4,7 @@ from h5t._array import Dataset
 from h5t._compile import Group
 from h5t._errors import H5TError, SchemaError, ValidationError
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "Dataset",
