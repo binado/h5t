@@ -46,8 +46,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Group.model_validate_hdf5(path)` and write with `group.model_dump_hdf5(path)`; the typed
   attribute model is `.attrs: T`. Loaded groups are detached (all file handles are closed
   before loading returns); a `Dataset` reads slices or the full array lazily.
-- `overwrite=True` behaves like h5py: it deletes the target group's contents and then
-  writes, so a failed overwrite leaves the group empty.
+- `overwrite=True` clears the target group's children and attributes before writing.
+  If writing fails part-way through, any children and attributes already written remain.
 - Attribute validators no longer run again when dumping.
 - **Breaking:** loading is a single Pydantic validation pass over a lazy view of the HDF5
   group. Errors use Pydantic's wording with the location translated to an HDF5 path, e.g.
