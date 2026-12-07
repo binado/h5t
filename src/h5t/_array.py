@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import typing
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from typing import Any, ClassVar, Generic, Self
 
@@ -313,7 +313,7 @@ class Dataset(Generic[T]):
         return np.array(arr, dtype=dtype, copy=copy)
 
     @contextmanager
-    def open(self) -> Iterator[h5py.Dataset]:
+    def open(self) -> Generator[h5py.Dataset]:
         """Open the source file and yield the live ``h5py.Dataset`` handle.
 
         Always looks at the file as it is now, and closes it when the ``with`` block
